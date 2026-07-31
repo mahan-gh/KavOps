@@ -1,0 +1,29 @@
+[package]
+name = "kavops"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+ 
+[dependencies]
+wasm-bindgen = "0.2"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+image-webp = "0.2"
+ravif = "0.11"
+rgb = "0.8"
+rav1d = { version = "0.1", optional = true }
+console_error_panic_hook = { version = "0.1", optional = true }
+serde = { version = "1", features = ["derive"] }
+serde-wasm-bindgen = "0.6"
+ 
+[features]
+default = ["panic-hook"]
+panic-hook = ["console_error_panic_hook"]
+avif-decode = ["rav1d"]
+ 
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"

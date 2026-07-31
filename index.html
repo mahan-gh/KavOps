@@ -1,0 +1,53 @@
+<!doctype html>
+<html>
+
+<head>
+    <meta charset="utf-8">
+    <title>wasm-image-codec test</title>
+</head>
+
+<body>
+    <h3>wasm-image-codec test</h3>
+    <input type="file" id="file" accept="image/*">
+    <select id="target">
+        <option value="png">png</option>
+        <option value="jpeg">jpeg</option>
+        <option value="webp">webp</option>
+        <option value="avif">avif</option>
+    </select>
+    <button id="run">Convert</button>
+    <p id="status"></p>
+    <img id="out" style="max-width: 400px; border: 1px solid #ccc;">
+
+    <script type="module">
+        import init, { convert } from './pkg/kavops.js';
+
+        const status = document.getElementById('status');
+        await init();
+        status.textContent = 'wasm loaded, ready.';
+
+        document.getElementById('run').addEventListener('click', async () => {
+            const fileInput = document.getElementById('file');
+            const target = document.getElementById('target').value;
+            if (!fileInput.files[0]) { status.textContent = 'pick a file first'; return; }
+
+            const bytes = new Uint8Array(await fileInput.files[0].arrayBuffer());
+            status.textContent = 'converting...';
+            try {
+                const t0 = performance.now();
+                const result = convert(bytes, target); // Uint8Array
+                const elapsedMs = performance.now() - t0;
+
+                const blob = new Blob([result], { type: `image/${target}` });
+                document.getElementById('out').src = URL.createObjectURL(blob);
+                status.textContent =
+                    `done in ${elapsedMs.toFixed(1)} ms — ${bytes.length} -> ${result.length} bytes ` +
+                    `(${(result.length / bytes.length * 100).toFixed(1)}% of original)`;
+            } catch (e) {
+                status.textContent = 'error: ' + e;
+            }
+        });
+    </script>
+</body>
+
+</html>
