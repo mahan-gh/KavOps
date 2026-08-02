@@ -1,16 +1,24 @@
 //!
 //! A wasm-targeted image decode/encode/convert library.
-//! Pipeline: bytes -> decode(format) -> RgbaImage -> encode(format) -> bytes.
+//! Pipeline: bytes -> decode(format) -> RgbImage -> encode(format) -> bytes.
 //! This indirection through a single common representation is what makes
 //! format conversion (e.g. WebP -> AVIF) "free" once two codecs exist.
 
+mod crop;
+mod error;
 mod formats;
 mod image_buf;
 
 use wasm_bindgen::prelude::*;
+use web_sys;
 
 pub use formats::ImageFormat;
 pub use image_buf::RgbaImage;
+
+use crate::{
+    crop::{CropData, crop_image},
+    image_buf::DecodedImage,
+};
 
 #[cfg(feature = "panic-hook")]
 fn set_panic_hook() {
@@ -27,39 +35,55 @@ pub fn init() {
     set_panic_hook();
 }
 
-/// Decode `bytes` (guessing format from content) and re-encode as `target_format`.
-/// `target_format` is a lowercase string: "webp" or "avif" for now.
-/// Returns the encoded bytes, or throws a JS error with a readable message.
-#[wasm_bindgen]
-pub fn convert(bytes: &[u8], target_format: &str) -> Result<Vec<u8>, JsError> {
-    let img = formats::decode_any(bytes).map_err(|e| JsError::new(&e.to_string()))?;
-    let target = ImageFormat::from_str(target_format).map_err(|e| JsError::new(&e.to_string()))?;
-    formats::encode(&img, target).map_err(|e| JsError::new(&e.to_string()))
+fn now_ms() -> f64 {
+    web_sys::window()
+        .expect("no window")
+        .performance()
+        .expect("no performance API")
+        .now()
 }
 
-/// Decode only. Returns raw RGBA8 pixels plus width/height, packed as
-/// [width_le_u32, height_le_u32, ...rgba_bytes] so JS can read it with one
-/// Uint8Array view without a second round trip for dimensions.
+// receive the decoded image buffer (or read the buffer it already has), crop the image and encode it to jpeg
+// Returns the encoded bytes, or throws a JS error with a readable message.
 #[wasm_bindgen]
-pub fn decode_to_rgba(bytes: &[u8]) -> Result<Vec<u8>, JsError> {
-    let img = formats::decode_any(bytes).map_err(|e| JsError::new(&e.to_string()))?;
-    let mut out = Vec::with_capacity(8 + img.pixels.len());
-    out.extend_from_slice(&img.width.to_le_bytes());
-    out.extend_from_slice(&img.height.to_le_bytes());
-    out.extend_from_slice(&img.pixels);
-    Ok(out)
+pub fn convert(image: DecodedImage, crop_data: JsValue) -> Result<Vec<u8>, JsError> {
+    let total_start = now_ms();
+
+    let serde_start = now_ms();
+    let crop_data: CropData =
+        serde_wasm_bindgen::from_value(crop_data).map_err(|e| JsError::new(&e.to_string()))?;
+    let serde_end = now_ms() - serde_start;
+
+    let rgba = image.into_rgba();
+
+    let cropped_start = now_ms();
+    let cropped_img = crop_image(rgba, crop_data).map_err(|e| JsError::new(&e.to_string()))?;
+    let cropped_end = now_ms() - cropped_start;
+
+    let encode_start = now_ms();
+    let final_img = formats::encode(&cropped_img).map_err(|e| JsError::new(&e.to_string()));
+    let encode_end = now_ms() - encode_start;
+
+    web_sys::console::log_1(
+        &format!(
+            "serde={:?}, crop={:?}, encode={:?}, total={:?}",
+            serde_end,
+            cropped_end,
+            encode_end,
+            now_ms() - total_start
+        )
+        .into(),
+    );
+    final_img
 }
 
-/// Encode raw RGBA8 pixels (width * height * 4 bytes) to `target_format`.
 #[wasm_bindgen]
-pub fn encode_from_rgba(
-    width: u32,
-    height: u32,
-    rgba: &[u8],
-    target_format: &str,
-) -> Result<Vec<u8>, JsError> {
-    let img = RgbaImage::from_raw(width, height, rgba.to_vec())
-        .map_err(|e| JsError::new(&e.to_string()))?;
-    let target = ImageFormat::from_str(target_format).map_err(|e| JsError::new(&e.to_string()))?;
-    formats::encode(&img, target).map_err(|e| JsError::new(&e.to_string()))
+pub fn decode(bytes: &[u8]) -> Result<DecodedImage, JsError> {
+    let decode_start = now_ms();
+    let rgba = formats::decode_any(bytes).map_err(|e| JsError::new(&e.to_string()))?;
+    let decode_time = now_ms() - decode_start;
+
+    web_sys::console::log_1(&format!("decode={:.3}ms", decode_time,).into());
+
+    Ok(rgba.into())
 }

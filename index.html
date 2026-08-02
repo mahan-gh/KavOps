@@ -1,53 +1,648 @@
-<!doctype html>
-<html>
+<!DOCTYPE html>
+<html lang="en">
 
 <head>
-    <meta charset="utf-8">
-    <title>wasm-image-codec test</title>
+  <meta charset="UTF-8">
+  <title>wasm crop/convert test harness</title>
+
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/cropperjs/1.6.2/cropper.min.js"></script>
+
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/cropperjs/1.6.2/cropper.min.css">
+
+  <style>
+    body {
+      font-family: system-ui, sans-serif;
+      margin: 2rem;
+      max-width: 900px;
+    }
+
+    #imgWrap {
+      max-width: 100%;
+      max-height: 500px;
+      margin: 1rem 0;
+    }
+
+    #imgWrap img {
+      max-width: 100%;
+      display: block;
+    }
+
+    button {
+      padding: 0.5rem 1rem;
+      margin-right: 0.5rem;
+      cursor: pointer;
+    }
+
+    pre {
+      background: #f4f4f4;
+      padding: 1rem;
+      overflow-x: auto;
+      white-space: pre-wrap;
+    }
+
+    #result canvas {
+      max-width: 400px;
+      border: 1px solid #ccc;
+      margin-top: 1rem;
+    }
+
+    .row {
+      margin-bottom: 1rem;
+    }
+
+    .err {
+      color: #b00020;
+      font-weight: bold;
+    }
+  </style>
 </head>
 
 <body>
-    <h3>wasm-image-codec test</h3>
-    <input type="file" id="file" accept="image/*">
-    <select id="target">
-        <option value="png">png</option>
-        <option value="jpeg">jpeg</option>
-        <option value="webp">webp</option>
-        <option value="avif">avif</option>
-    </select>
-    <button id="run">Convert</button>
-    <p id="status"></p>
-    <img id="out" style="max-width: 400px; border: 1px solid #ccc;">
 
-    <script type="module">
-        import init, { convert } from './pkg/kavops.js';
+  <h1>wasm crop/convert test</h1>
 
-        const status = document.getElementById('status');
+  <div class="row">
+    <input type="file" id="fileInput" accept="image/*">
+  </div>
+
+  <div id="imgWrap" style="display:none;">
+    <img id="cropperImg" alt="to crop">
+
+    <button id="btnRotateLeft" type="button">
+      ↶ Rotate left
+    </button>
+
+    <button id="btnRotateRight" type="button">
+      ↷ Rotate right
+    </button>
+  </div>
+
+  <div class="row">
+    <button id="btnCrop" disabled>
+      Crop &amp; Convert (wasm)
+    </button>
+
+    <!-- <button id="btnDecode" disabled>
+      Decode only (wasm)
+    </button> -->
+  </div>
+
+  <pre id="log">Loading wasm module…</pre>
+
+  <div id="result"></div>
+
+  <script type="module">
+
+    import init, {
+      convert,
+      decode
+    } from './pkg/kavops.js';
+
+
+    /*
+     * DOM elements
+     */
+    const log = document.getElementById('log');
+    const fileInput = document.getElementById('fileInput');
+    const imgWrap = document.getElementById('imgWrap');
+    const cropperImg = document.getElementById('cropperImg');
+
+    const btnCrop = document.getElementById('btnCrop');
+    // const btnDecode = document.getElementById('btnDecode');
+
+    const resultDiv = document.getElementById('result');
+
+    const btnRotateLeft =
+      document.getElementById('btnRotateLeft');
+
+    const btnRotateRight =
+      document.getElementById('btnRotateRight');
+
+
+    /*
+     * Application state
+     */
+    let cropper = null;
+
+    // Original encoded bytes.
+    let currentBytes = null;
+
+    /*
+     * IMPORTANT:
+     *
+     * This object owns the decoded RGBA pixels inside WASM.
+     *
+     * It stays alive after the initial decode so that
+     * convert() can reuse it.
+     *
+     * Do NOT free this after rendering the preview.
+     */
+    let decodedImage = null;
+
+    let decodedCanvas = null;
+
+
+    /*
+     * Logging helpers
+     */
+    function print(msg) {
+      log.textContent =
+        typeof msg === 'string'
+          ? msg
+          : JSON.stringify(msg, null, 2);
+    }
+
+
+    function printErr(e) {
+      log.innerHTML =
+        `<span class="err">Error:</span> ${e?.message ?? e}`;
+
+      console.error(e);
+    }
+
+
+    /*
+     * Free the current decoded WASM image.
+     *
+     * Keeping this in one place makes ownership easier
+     * to reason about.
+     */
+    function freeDecodedImage() {
+      if (decodedImage) {
+        decodedImage.free();
+        decodedImage = null;
+      }
+    }
+
+
+    /*
+     * Destroy the current Cropper instance.
+     */
+    function destroyCropper() {
+      if (cropper) {
+        cropper.destroy();
+        cropper = null;
+      }
+    }
+
+
+    /*
+     * Convert a DecodedImage into a canvas.
+     *
+     * IMPORTANT:
+     *
+     * decoded.view() is a zero-copy view into WASM memory.
+     * We immediately copy those pixels into a JS-owned
+     * Uint8Array before doing anything that could invalidate
+     * the WASM object.
+     */
+    function decodedImageToCanvas(decoded) {
+      const width = decoded.width;
+      const height = decoded.height;
+
+      const pixels = new Uint8Array(decoded.view());
+
+      const canvas = document.createElement('canvas');
+
+      canvas.width = width;
+      canvas.height = height;
+
+      const ctx = canvas.getContext('2d');
+
+      if (!ctx) {
+        throw new Error('Could not create 2D canvas context.');
+      }
+
+      const imageData = new ImageData(
+        new Uint8ClampedArray(pixels),
+        width,
+        height
+      );
+
+      ctx.putImageData(
+        imageData,
+        0,
+        0
+      );
+
+      return canvas;
+    }
+
+
+    /*
+     * Display a decoded image directly.
+     */
+    function renderDecodedImage(decoded) {
+      const canvas = decodedImageToCanvas(decoded);
+
+      decodedCanvas = canvas;
+
+      resultDiv.innerHTML = '';
+
+      resultDiv.appendChild(canvas);
+    }
+
+
+    /*
+     * WASM initialization
+     */
+    async function main() {
+      try {
         await init();
-        status.textContent = 'wasm loaded, ready.';
 
-        document.getElementById('run').addEventListener('click', async () => {
-            const fileInput = document.getElementById('file');
-            const target = document.getElementById('target').value;
-            if (!fileInput.files[0]) { status.textContent = 'pick a file first'; return; }
+        print(
+          'wasm module ready. Choose an image file.'
+        );
 
-            const bytes = new Uint8Array(await fileInput.files[0].arrayBuffer());
-            status.textContent = 'converting...';
+        /*
+         * The buttons are enabled once WASM is ready.
+         *
+         * Actual operations still check that an image
+         * has been selected/decoded.
+         */
+        btnCrop.disabled = false;
+        // btnDecode.disabled = false;
+
+      } catch (e) {
+        printErr(e);
+      }
+    }
+
+
+    /*
+     * Rotate cropper left.
+     */
+    btnRotateLeft.addEventListener(
+      'click',
+      () => {
+        if (!cropper) return;
+
+        cropper.rotate(-90);
+      }
+    );
+
+
+    /*
+     * Rotate cropper right.
+     */
+    btnRotateRight.addEventListener(
+      'click',
+      () => {
+        if (!cropper) return;
+
+        cropper.rotate(90);
+      }
+    );
+
+
+    /*
+     * File selection.
+     *
+     * This is now the ONLY place where we decode the
+     * original encoded image.
+     *
+     * The resulting DecodedImage stays alive and is reused
+     * by the Crop + Convert operation.
+     */
+    fileInput.addEventListener(
+      'change',
+      async (e) => {
+        const file = e.target.files[0];
+
+        if (!file) {
+          return;
+        }
+
+        try {
+          /*
+           * Reset previous state.
+           */
+          destroyCropper();
+          freeDecodedImage();
+
+          decodedCanvas = null;
+          currentBytes = null;
+
+          imgWrap.style.display = 'none';
+          resultDiv.innerHTML = '';
+
+          /*
+           * Read the encoded source file.
+           */
+          currentBytes = new Uint8Array(
+            await file.arrayBuffer()
+          );
+
+          /*
+           * Decode the source image ONCE.
+           *
+           * This DecodedImage stays alive.
+           */
+          print(
+            `Decoding ${file.name}...`
+          );
+
+          const t0 = performance.now();
+
+          decodedImage = decode(currentBytes);
+
+          const t1 = performance.now();
+
+          const width = decodedImage.width;
+          const height = decodedImage.height;
+
+          /*
+           * Make a JS-owned canvas copy for Cropper.
+           *
+           * We intentionally DO NOT free decodedImage here.
+           *
+           * convert() will reuse the same WASM decoded image.
+           */
+          const canvas = decodedImageToCanvas(
+            decodedImage
+          );
+
+          decodedCanvas = canvas;
+
+          /*
+           * CropperJS works with an <img>, so convert the
+           * canvas into a browser-supported PNG.
+           */
+          const imageUrl = canvas.toDataURL(
+            'image/png'
+          );
+
+          /*
+           * Wait for the generated image to load.
+           */
+          cropperImg.onload = () => {
             try {
-                const t0 = performance.now();
-                const result = convert(bytes, target); // Uint8Array
-                const elapsedMs = performance.now() - t0;
+              destroyCropper();
 
-                const blob = new Blob([result], { type: `image/${target}` });
-                document.getElementById('out').src = URL.createObjectURL(blob);
-                status.textContent =
-                    `done in ${elapsedMs.toFixed(1)} ms — ${bytes.length} -> ${result.length} bytes ` +
-                    `(${(result.length / bytes.length * 100).toFixed(1)}% of original)`;
+              cropper = new Cropper(
+                cropperImg,
+                {
+                  viewMode: 1,
+                  autoCropArea: 0.8,
+                }
+              );
+
+              print(
+                `Decoded ${file.name} in ` +
+                `${(t1 - t0).toFixed(1)}ms — ` +
+                `${width}x${height} RGBA image.`
+              );
+
             } catch (e) {
-                status.textContent = 'error: ' + e;
+              printErr(e);
             }
-        });
-    </script>
+          };
+
+          cropperImg.src = imageUrl;
+
+          imgWrap.style.display = 'block';
+
+        } catch (e) {
+          /*
+           * If decoding fails, make sure the partially
+           * allocated WASM image is released.
+           */
+          freeDecodedImage();
+
+          currentBytes = null;
+
+          destroyCropper();
+
+          imgWrap.style.display = 'none';
+
+          printErr(e);
+        }
+      }
+    );
+
+
+    /*
+     * Explicit decode button.
+     *
+     * IMPORTANT:
+     *
+     * We do NOT call decode(currentBytes) here.
+     *
+     * The image was already decoded when the file was
+     * selected. We simply render the existing decoded image.
+     */
+    // btnDecode.addEventListener(
+    //   'click',
+    //   () => {
+    //     if (!decodedImage) {
+    //       print(
+    //         'Please select an image first.'
+    //       );
+
+    //       return;
+    //     }
+
+    //     try {
+    //       const t0 = performance.now();
+
+    //       /*
+    //        * Render the existing decoded image.
+    //        *
+    //        * No WASM decode happens here.
+    //        */
+    //       renderDecodedImage(
+    //         decodedImage
+    //       );
+
+    //       const t1 = performance.now();
+
+    //       print(
+    //         `decode() already available — ` +
+    //         `rendered in ${(t1 - t0).toFixed(1)}ms — ` +
+    //         `${decodedImage.width}x` +
+    //         `${decodedImage.height} RGBA image.`
+    //       );
+
+    //     } catch (e) {
+    //       printErr(e);
+    //     }
+    //   }
+    // );
+
+
+    /*
+     * Crop + convert.
+     *
+     * IMPORTANT:
+     *
+     * This passes decodedImage directly to Rust.
+     *
+     * Rust should have:
+     *
+     *   convert(
+     *       image: DecodedImage,
+     *       crop_data: JsValue
+     *   )
+     *
+     * The DecodedImage is consumed by convert().
+     *
+     * Therefore:
+     *
+     *   decode happens once
+     *   crop happens once
+     *   encode happens once
+     *
+     * There is NO second decode.
+     */
+    btnCrop.addEventListener(
+      'click',
+      () => {
+        if (!decodedImage || !cropper) {
+          print(
+            'Please select and decode an image first.'
+          );
+
+          return;
+        }
+
+        try {
+          /*
+           * Get the crop coordinates in the source
+           * image's coordinate system.
+           */
+          const data = cropper.getData(true);
+
+          const cropData = {
+            x: data.x,
+            y: data.y,
+            width: data.width,
+            height: data.height,
+            rotate: data.rotate,
+            scaleX: data.scaleX,
+            scaleY: data.scaleY,
+          };
+
+          print(
+            `Calling convert() with:\n` +
+            JSON.stringify(
+              cropData,
+              null,
+              2
+            )
+          );
+
+          const t0 = performance.now();
+
+          /*
+           * REUSE THE ALREADY-DECODED IMAGE.
+           *
+           * Do NOT pass currentBytes here.
+           *
+           * This is the critical change.
+           *
+           * Rust:
+           *
+           *   convert(decodedImage, cropData)
+           *
+           * consumes decodedImage.
+           */
+          const image = decodedImage;
+
+          const outBytes = convert(
+            image,
+            cropData
+          );
+
+          /*
+           * Ownership of the Rust DecodedImage has now
+           * been consumed by convert().
+           *
+           * Do not call image.free().
+           *
+           * Do not use image again.
+           */
+          decodedImage = null;
+
+          const t1 = performance.now();
+
+          /*
+           * convert() returns JPEG bytes.
+           */
+          const blob = new Blob(
+            [outBytes],
+            {
+              type: 'image/jpeg'
+            }
+          );
+
+          const url = URL.createObjectURL(
+            blob
+          );
+
+          /*
+           * Clean up the previous result URL if we had one.
+           *
+           * This variable is attached to the result element
+           * so it can be released when the next result is
+           * generated.
+           */
+          if (resultDiv.dataset.objectUrl) {
+            URL.revokeObjectURL(
+              resultDiv.dataset.objectUrl
+            );
+          }
+
+          resultDiv.dataset.objectUrl = url;
+
+          resultDiv.innerHTML = `
+            <p>
+              convert() ok in
+              ${(t1 - t0).toFixed(1)}ms —
+              ${outBytes.length} bytes out.
+            </p>
+
+            <img
+              src="${url}"
+              alt="cropped result"
+              style="max-width: 100%; height: auto;"
+            >
+
+            <p>
+              <a
+                href="${url}"
+                download="cropped.jpg"
+              >
+                Download result
+              </a>
+            </p>
+          `;
+
+          print(
+            `Success — convert() completed in ` +
+            `${(t1 - t0).toFixed(1)}ms.`
+          );
+
+        } catch (e) {
+          /*
+           * If convert() threw after taking ownership,
+           * we cannot safely assume the Rust object is still
+           * usable. Clear our JS reference.
+           */
+          decodedImage = null;
+
+          printErr(e);
+        }
+      }
+    );
+
+
+    /*
+     * Start the application.
+     */
+    main();
+
+  </script>
+
 </body>
 
 </html>
